@@ -76,3 +76,69 @@ Stage Summary:
 - 71 checklist items across 5 categories
 - Two video scripts (75s and 2m45s) with matching demo storyboard
 - LinkedIn posts, resume bullets, and portfolio paragraph ready to use
+
+---
+Task ID: 4
+Agent: Main Agent (QA/Review Pass)
+Task: Full code review, QA audit, and final-polish improvements for internship submission
+
+Work Log:
+- Performed comprehensive audit of all project files (page.tsx, translate/route.ts, detect/route.ts, languages.ts, layout.tsx, globals.css)
+- Identified 20 issues across categories: TTS fallback, speech cleanup, same-language warning, empty states, error messages, source TTS, dark mode, loading states, history confirmation, history truncation, mobile responsiveness, accessibility, AbortController, form validation, copy feedback, textarea auto-height, network status, translation source indicator, button states, security
+- Rewrote /src/app/page.tsx with all 20 improvements implemented:
+  1. TTS browser support check with isSpeechSupported() helper
+  2. Speech cleanup on unmount via useEffect
+  3. Same-language warning banner + disabled translate button
+  4. Better empty state with call-to-action
+  5. classifyError() helper for network/timeout/server/rate-limit/auth errors
+  6. Source text TTS button with isSpeakingSource state
+  7. Dark mode toggle using next-themes (Sun/Moon button in header)
+  8. Skeleton loading animation replacing simple spinner
+  9. AlertDialog confirmation before clearing history
+  10. Full text stored in history, display truncated with "..."
+  11. Mobile: flex-col sm:flex-row language bar stacks on small screens
+  12. ARIA: role="listbox"/"option", aria-selected, aria-live="polite" for SR announcements
+  13. AbortController for request cancellation on new translate
+  14. Character limit reached (destructive) vs near limit (amber) messages
+  15. Green ring flash on target panel when copy succeeds
+  16. Textarea auto-height grows with content up to 400px
+  17. Offline badge in header with WifiOff icon
+  18. Translation source badge (Azure/AI Engine) in output panel
+  19. Better disabled states with opacity + cursor-not-allowed
+  20. No sensitive keys exposed in frontend (verified)
+- Updated /src/app/layout.tsx: added ThemeProvider from next-themes
+- Rewrote /src/app/api/translate/route.ts with 10 improvements:
+  1. mapAzureError() for 401/403/429/404/503 with actionable messages
+  2. AbortController timeout (10s Azure, 30s LLM)
+  3. Language code validation against SUPPORTED_LANG_CODES Set
+  4. Same-language message field
+  5. Rate limiting production comment
+  6. Security headers (X-Content-Type-Options, X-Frame-Options, etc.)
+  7. Context-aware LLM prompt (short/long text, code snippets, auto-detect)
+  8. Consistent errorResponse() format with error/code/details
+  9. 100KB request size limit
+  10. LLM auto-detect returns detectedLanguage via DETECTED_LANG: marker
+- Rewrote /src/app/api/detect/route.ts with 8 improvements:
+  1. Azure error message mapping (401/403/429/503)
+  2. AbortController timeout (10s Azure, 30s LLM)
+  3. Max 10000 char input validation
+  4. Better LLM prompt with short-text edge case handling
+  5. Confidence warning when score < 0.3 or text < 3 chars
+  6. Consistent error format {error, code?}
+  7. Security headers
+  8. Rate limiting TODO comment
+- Created /home/z/my-project/TESTING_CHECKLIST.md: 75 test items across 7 sections (pre-testing setup, core functionality, language selection, UI/UX, error handling, accessibility, sample test cases)
+- Created /home/z/my-project/DEPLOYMENT.md: 7 sections (prerequisites, local deployment, 4 free deployment options, env vars, verification, troubleshooting, security checklist)
+- Visual QA tested with agent-browser: all features pass (translation, dark mode, copy, swap, no console errors)
+- ESLint passes with zero errors
+- Dev server compiles successfully
+
+Stage Summary:
+- 20 frontend improvements applied to page.tsx
+- 10 backend improvements applied to translate/route.ts
+- 8 backend improvements applied to detect/route.ts
+- ThemeProvider added to layout.tsx for dark mode support
+- TESTING_CHECKLIST.md with 75 test items and 10 sample test cases
+- DEPLOYMENT.md with 4 free hosting options and security checklist
+- All features visually verified working via agent-browser
+- Zero lint errors, zero compilation errors, zero runtime errors

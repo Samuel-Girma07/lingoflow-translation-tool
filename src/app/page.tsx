@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useCallback, useRef, useEffect } from "react";
+import { useTheme } from "next-themes";
 import {
   Languages,
   ArrowRightLeft,
@@ -18,6 +19,11 @@ import {
   Globe,
   Sparkles,
   AlertCircle,
+  Sun,
+  Moon,
+  WifiOff,
+  Wifi,
+  ArrowRight,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -36,7 +42,24 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { languages, targetLanguages, getLanguageByCode, type Language } from "@/lib/languages";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
+import {
+  languages,
+  targetLanguages,
+  getLanguageByCode,
+  type Language,
+} from "@/lib/languages";
 import { useToast } from "@/hooks/use-toast";
 
 const MAX_CHARS = 5000;
@@ -50,8 +73,84 @@ interface TranslationHistoryItem {
   timestamp: Date;
 }
 
+// Helper: check if Web Speech API is supported
+function isSpeechSupported(): boolean {
+  return typeof window !== "undefined" && "speechSynthesis" in window;
+}
+
+// Helper: map language codes for Web Speech API
+function mapLangForSpeech(code: string): string {
+  if (code === "zh-Hans") return "zh-CN";
+  if (code === "zh-Hant") return "zh-TW";
+  return code;
+}
+
+// Helper: classify errors for better messages
+function classifyError(error: unknown): {
+  title: string;
+  description: string;
+} {
+  if (!navigator.onLine) {
+    return {
+      title: "No internet connection",
+      description:
+        "Please check your network connection and try again. Translation requires an active internet connection.",
+    };
+  }
+
+  if (error instanceof TypeError && error.message === "Failed to fetch") {
+    return {
+      title: "Network error",
+      description:
+        "Could not reach the translation server. Please check your internet connection and try again.",
+    };
+  }
+
+  if (error instanceof Error) {
+    const msg = error.message.toLowerCase();
+    if (msg.includes("timeout") || msg.includes("aborted")) {
+      return {
+        title: "Request timed out",
+        description:
+          "The translation took too long. Try again with shorter text or check your connection.",
+      };
+    }
+    if (msg.includes("500") || msg.includes("server")) {
+      return {
+        title: "Server error",
+        description:
+          "The translation service is experiencing issues. Please try again in a moment.",
+      };
+    }
+    if (msg.includes("429") || msg.includes("rate") || msg.includes("limit")) {
+      return {
+        title: "Rate limited",
+        description:
+          "Too many requests. Please wait a moment before trying again.",
+      };
+    }
+    if (msg.includes("401") || msg.includes("403") || msg.includes("key")) {
+      return {
+        title: "Authentication error",
+        description:
+          "The translation API key is missing or invalid. Please check the configuration.",
+      };
+    }
+    return {
+      title: "Translation error",
+      description: error.message,
+    };
+  }
+
+  return {
+    title: "Translation error",
+    description: "An unexpected error occurred. Please try again.",
+  };
+}
+
 export default function Home() {
   const { toast } = useToast();
+  const { theme, setTheme } = useTheme();
 
   // Translation state
   const [sourceText, setSourceText] = useState("");
@@ -60,12 +159,18 @@ export default function Home() {
   const [targetLang, setTargetLang] = useState("es");
   const [isLoading, setIsLoading] = useState(false);
   const [detectedLang, setDetectedLang] = useState<string | null>(null);
+  const [translationSource, setTranslationSource] = useState<
+    "azure" | "llm" | "none" | null
+  >(null);
 
   // UI state
   const [copied, setCopied] = useState(false);
+  const [copyFlash, setCopyFlash] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [isSpeakingSource, setIsSpeakingSource] = useState(false);
   const [history, setHistory] = useState<TranslationHistoryItem[]>([]);
   const [showHistory, setShowHistory] = useState(false);
+  const [isOnline, setIsOnline] = useState(true);
 
   // Search state for dropdowns
   const [sourceSearch, setSourceSearch] = useState("");
@@ -73,17 +178,62 @@ export default function Home() {
   const [sourceOpen, setSourceOpen] = useState(false);
   const [targetOpen, setTargetOpen] = useState(false);
 
+  // Refs
   const sourceTextareaRef = useRef<HTMLTextAreaElement>(null);
   const speechRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const sourceSpeechRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   // Character count
   const charCount = sourceText.length;
-  const wordCount = sourceText.trim() ? sourceText.trim().split(/\s+/).length : 0;
+  const wordCount = sourceText.trim()
+    ? sourceText.trim().split(/\s+/).length
+    : 0;
   const translatedWordCount = translatedText.trim()
     ? translatedText.trim().split(/\s+/).length
     : 0;
 
-  // Translate function
+  // Same language warning
+  const sameLanguageSelected =
+    sourceLang !== "auto" && sourceLang === targetLang;
+
+  // Character limit reached
+  const charLimitReached = charCount >= MAX_CHARS;
+  const charNearLimit = charCount > MAX_CHARS * 0.9;
+
+  // ---- Network status ----
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const updateOnlineStatus = () => setIsOnline(navigator.onLine);
+    updateOnlineStatus();
+
+    window.addEventListener("online", updateOnlineStatus);
+    window.addEventListener("offline", updateOnlineStatus);
+
+    return () => {
+      window.removeEventListener("online", updateOnlineStatus);
+      window.removeEventListener("offline", updateOnlineStatus);
+    };
+  }, []);
+
+  // ---- Speech cleanup on unmount ----
+  useEffect(() => {
+    return () => {
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
+
+  // ---- Abort in-flight request on unmount ----
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
+  // ---- Translate function ----
   const handleTranslate = useCallback(async () => {
     if (!sourceText.trim()) {
       toast({
@@ -94,8 +244,37 @@ export default function Home() {
       return;
     }
 
+    if (sameLanguageSelected) {
+      toast({
+        title: "Same language",
+        description:
+          "Source and target languages are the same. Please select a different target language.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    if (!navigator.onLine) {
+      toast({
+        title: "No internet connection",
+        description:
+          "Translation requires an active internet connection. Please check your network.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    // Cancel any in-flight request
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setIsLoading(true);
     setDetectedLang(null);
+    setTranslationSource(null);
 
     try {
       const response = await fetch("/api/translate", {
@@ -106,6 +285,7 @@ export default function Home() {
           sourceLang,
           targetLang,
         }),
+        signal: controller.signal,
       });
 
       const data = await response.json();
@@ -116,37 +296,55 @@ export default function Home() {
 
       setTranslatedText(data.translatedText);
       setDetectedLang(data.detectedLanguage);
+      setTranslationSource(data.source);
 
-      // Add to history
+      // Add to history — store FULL text, not truncated
       const historyItem: TranslationHistoryItem = {
         id: Date.now().toString(),
-        sourceText: sourceText.slice(0, 100),
-        translatedText: data.translatedText.slice(0, 100),
+        sourceText: sourceText,
+        translatedText: data.translatedText,
         sourceLang,
         targetLang,
         timestamp: new Date(),
       };
       setHistory((prev) => [historyItem, ...prev].slice(0, 20));
 
+      // Screen reader announcement
+      const announcement = document.getElementById("sr-announcement");
+      if (announcement) {
+        announcement.textContent =
+          "Translation complete. " +
+          (data.source === "azure"
+            ? "Powered by Microsoft Translator."
+            : "Powered by AI Engine.");
+      }
+
       toast({
         title: "Translation complete",
-        description: `Translated using ${data.source === "azure" ? "Microsoft Translator" : "AI Engine"}`,
+        description: `Translated using ${
+          data.source === "azure" ? "Microsoft Translator" : "AI Engine"
+        }`,
       });
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Translation failed";
+      // Don't show error if request was aborted (new request started)
+      if (error instanceof DOMException && error.name === "AbortError") return;
+
+      const classified = classifyError(error);
       toast({
-        title: "Translation error",
-        description: message,
+        title: classified.title,
+        description: classified.description,
         variant: "destructive",
       });
       setTranslatedText("");
+      setTranslationSource(null);
     } finally {
-      setIsLoading(false);
+      if (abortControllerRef.current === controller) {
+        setIsLoading(false);
+      }
     }
-  }, [sourceText, sourceLang, targetLang, toast]);
+  }, [sourceText, sourceLang, targetLang, toast, sameLanguageSelected]);
 
-  // Swap languages
+  // ---- Swap languages ----
   const handleSwap = useCallback(() => {
     if (sourceLang === "auto") {
       toast({
@@ -165,26 +363,37 @@ export default function Home() {
     setDetectedLang(null);
   }, [sourceLang, targetLang, sourceText, translatedText, toast]);
 
-  // Copy translated text
+  // ---- Copy translated text ----
   const handleCopy = useCallback(async () => {
     if (!translatedText) return;
     try {
       await navigator.clipboard.writeText(translatedText);
       setCopied(true);
+      setCopyFlash(true);
       toast({ title: "Copied!", description: "Translation copied to clipboard." });
       setTimeout(() => setCopied(false), 2000);
+      setTimeout(() => setCopyFlash(false), 600);
     } catch {
       toast({
         title: "Copy failed",
-        description: "Could not copy to clipboard.",
+        description: "Could not copy to clipboard. Try selecting and copying manually.",
         variant: "destructive",
       });
     }
   }, [translatedText, toast]);
 
-  // Text-to-speech
+  // ---- Text-to-speech for translated text ----
   const handleSpeak = useCallback(() => {
     if (!translatedText) return;
+
+    if (!isSpeechSupported()) {
+      toast({
+        title: "Text-to-speech not supported",
+        description: "Your browser does not support speech synthesis. Try Chrome or Edge.",
+        variant: "destructive",
+      });
+      return;
+    }
 
     if (isSpeaking) {
       window.speechSynthesis.cancel();
@@ -192,9 +401,14 @@ export default function Home() {
       return;
     }
 
+    // Cancel source speech if playing
+    if (isSpeakingSource) {
+      window.speechSynthesis.cancel();
+      setIsSpeakingSource(false);
+    }
+
     const utterance = new SpeechSynthesisUtterance(translatedText);
-    const langCode = targetLang === "zh-Hans" ? "zh-CN" : targetLang === "zh-Hant" ? "zh-TW" : targetLang;
-    utterance.lang = langCode;
+    utterance.lang = mapLangForSpeech(targetLang);
     utterance.rate = 0.9;
 
     utterance.onend = () => setIsSpeaking(false);
@@ -203,18 +417,62 @@ export default function Home() {
     speechRef.current = utterance;
     setIsSpeaking(true);
     window.speechSynthesis.speak(utterance);
-  }, [translatedText, targetLang, isSpeaking]);
+  }, [translatedText, targetLang, isSpeaking, isSpeakingSource]);
 
-  // Clear all
+  // ---- Text-to-speech for source text ----
+  const handleSpeakSource = useCallback(() => {
+    if (!sourceText) return;
+
+    if (!isSpeechSupported()) {
+      toast({
+        title: "Text-to-speech not supported",
+        description: "Your browser does not support speech synthesis. Try Chrome or Edge.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    if (isSpeakingSource) {
+      window.speechSynthesis.cancel();
+      setIsSpeakingSource(false);
+      return;
+    }
+
+    // Cancel target speech if playing
+    if (isSpeaking) {
+      window.speechSynthesis.cancel();
+      setIsSpeaking(false);
+    }
+
+    const utterance = new SpeechSynthesisUtterance(sourceText);
+    // Use detected language if auto, otherwise source language
+    const langToUse =
+      sourceLang === "auto" && detectedLang ? detectedLang : sourceLang;
+    utterance.lang = mapLangForSpeech(langToUse);
+    utterance.rate = 0.9;
+
+    utterance.onend = () => setIsSpeakingSource(false);
+    utterance.onerror = () => setIsSpeakingSource(false);
+
+    sourceSpeechRef.current = utterance;
+    setIsSpeakingSource(true);
+    window.speechSynthesis.speak(utterance);
+  }, [sourceText, sourceLang, detectedLang, isSpeakingSource, isSpeaking]);
+
+  // ---- Clear all ----
   const handleClear = useCallback(() => {
     setSourceText("");
     setTranslatedText("");
     setDetectedLang(null);
-    window.speechSynthesis.cancel();
+    setTranslationSource(null);
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
     setIsSpeaking(false);
+    setIsSpeakingSource(false);
   }, []);
 
-  // Reset
+  // ---- Reset ----
   const handleReset = useCallback(() => {
     handleClear();
     setSourceLang("auto");
@@ -222,7 +480,7 @@ export default function Home() {
     setHistory([]);
   }, [handleClear]);
 
-  // Handle keyboard shortcut
+  // ---- Keyboard shortcut ----
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
@@ -234,7 +492,18 @@ export default function Home() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [handleTranslate]);
 
-  // Filtered languages for search
+  // ---- Textarea auto-height ----
+  useEffect(() => {
+    const textarea = sourceTextareaRef.current;
+    if (!textarea) return;
+
+    // Reset height to auto to shrink if needed, then set to scrollHeight
+    textarea.style.height = "auto";
+    const newHeight = Math.min(textarea.scrollHeight, 400);
+    textarea.style.height = `${newHeight}px`;
+  }, [sourceText]);
+
+  // ---- Filtered languages for search ----
   const filteredSourceLanguages = languages.filter(
     (l) =>
       l.name.toLowerCase().includes(sourceSearch.toLowerCase()) ||
@@ -252,7 +521,7 @@ export default function Home() {
   const selectedSourceLang = getLanguageByCode(sourceLang);
   const selectedTargetLang = getLanguageByCode(targetLang);
 
-  // Load history from a translation item
+  // ---- Load history item ----
   const loadFromHistory = useCallback((item: TranslationHistoryItem) => {
     setSourceText(item.sourceText);
     setTranslatedText(item.translatedText);
@@ -261,8 +530,16 @@ export default function Home() {
     setShowHistory(false);
   }, []);
 
+  // ---- Theme toggle ----
+  const toggleTheme = useCallback(() => {
+    setTheme(theme === "dark" ? "light" : "dark");
+  }, [theme, setTheme]);
+
   return (
     <div className="min-h-screen flex flex-col bg-gradient-to-br from-slate-50 via-white to-amber-50/30 dark:from-slate-950 dark:via-slate-900 dark:to-slate-950">
+      {/* Screen reader announcements */}
+      <div id="sr-announcement" className="sr-only" role="status" aria-live="polite" />
+
       {/* Header */}
       <header className="border-b bg-white/80 dark:bg-slate-900/80 backdrop-blur-md sticky top-0 z-50">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 py-4">
@@ -281,10 +558,56 @@ export default function Home() {
               </div>
             </div>
             <div className="flex items-center gap-2">
+              {/* Network status indicator */}
+              {!isOnline && (
+                <TooltipProvider>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Badge
+                        variant="destructive"
+                        className="gap-1 text-[10px] px-2"
+                      >
+                        <WifiOff className="h-3 w-3" />
+                        Offline
+                      </Badge>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      You are offline. Translation requires internet.
+                    </TooltipContent>
+                  </Tooltip>
+                </TooltipProvider>
+              )}
+
               <Badge variant="secondary" className="hidden sm:flex gap-1">
                 <Sparkles className="h-3 w-3" />
                 CodeAlpha Project
               </Badge>
+
+              {/* Dark mode toggle */}
+              <TooltipProvider>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      onClick={toggleTheme}
+                      aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+                      className="shrink-0"
+                    >
+                      {theme === "dark" ? (
+                        <Sun className="h-4 w-4" />
+                      ) : (
+                        <Moon className="h-4 w-4" />
+                      )}
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    {theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+                  </TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
+
+              {/* History button */}
               <Button
                 variant="ghost"
                 size="icon"
@@ -317,20 +640,43 @@ export default function Home() {
                 </h3>
                 <div className="flex items-center gap-2">
                   {history.length > 0 && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => setHistory([])}
-                      className="text-xs text-destructive hover:text-destructive"
-                    >
-                      Clear All
-                    </Button>
+                    <AlertDialog>
+                      <AlertDialogTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="text-xs text-destructive hover:text-destructive"
+                        >
+                          Clear All
+                        </Button>
+                      </AlertDialogTrigger>
+                      <AlertDialogContent>
+                        <AlertDialogHeader>
+                          <AlertDialogTitle>Clear all history?</AlertDialogTitle>
+                          <AlertDialogDescription>
+                            This will permanently delete all {history.length}{" "}
+                            translation{history.length !== 1 ? "s" : ""} from your
+                            history. This action cannot be undone.
+                          </AlertDialogDescription>
+                        </AlertDialogHeader>
+                        <AlertDialogFooter>
+                          <AlertDialogCancel>Cancel</AlertDialogCancel>
+                          <AlertDialogAction
+                            onClick={() => setHistory([])}
+                            className="bg-destructive text-white hover:bg-destructive/90"
+                          >
+                            Clear All
+                          </AlertDialogAction>
+                        </AlertDialogFooter>
+                      </AlertDialogContent>
+                    </AlertDialog>
                   )}
                   <Button
                     variant="ghost"
                     size="icon"
                     className="h-6 w-6"
                     onClick={() => setShowHistory(false)}
+                    aria-label="Close history panel"
                   >
                     <X className="h-3 w-3" />
                   </Button>
@@ -351,6 +697,7 @@ export default function Home() {
                           key={item.id}
                           onClick={() => loadFromHistory(item)}
                           className="w-full text-left p-2.5 rounded-lg border bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors group"
+                          aria-label={`Load translation: ${item.sourceText.slice(0, 50)}`}
                         >
                           <div className="flex items-center gap-2 text-xs text-muted-foreground mb-1">
                             <span>{srcLang?.name || item.sourceLang}</span>
@@ -361,10 +708,13 @@ export default function Home() {
                             </span>
                           </div>
                           <p className="text-sm font-medium truncate group-hover:text-amber-600 transition-colors">
-                            {item.sourceText}
+                            {item.sourceText.slice(0, 100)}
+                            {item.sourceText.length > 100 ? "..." : ""}
                           </p>
                           <p className="text-xs text-muted-foreground truncate mt-0.5">
-                            → {item.translatedText}
+                            →{" "}
+                            {item.translatedText.slice(0, 100)}
+                            {item.translatedText.length > 100 ? "..." : ""}
                           </p>
                         </button>
                       );
@@ -376,8 +726,8 @@ export default function Home() {
           </Card>
         )}
 
-        {/* Language Selection Bar */}
-        <div className="flex items-center gap-2 sm:gap-4 mb-4">
+        {/* Language Selection Bar - stacks on small screens */}
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 sm:gap-4 mb-4">
           {/* Source Language Selector */}
           <div className="flex-1">
             <Popover open={sourceOpen} onOpenChange={setSourceOpen}>
@@ -416,14 +766,17 @@ export default function Home() {
                       value={sourceSearch}
                       onChange={(e) => setSourceSearch(e.target.value)}
                       className="w-full pl-8 pr-3 py-2 text-sm border rounded-md bg-background focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                      aria-label="Search source languages"
                     />
                   </div>
                 </div>
-                <ScrollArea className="h-64">
+                <ScrollArea className="h-64" role="listbox" aria-label="Source language list">
                   <div className="p-1">
                     {filteredSourceLanguages.map((lang) => (
                       <button
                         key={lang.code}
+                        role="option"
+                        aria-selected={sourceLang === lang.code}
                         onClick={() => {
                           setSourceLang(lang.code);
                           setSourceOpen(false);
@@ -454,27 +807,29 @@ export default function Home() {
           </div>
 
           {/* Swap Button */}
-          <TooltipProvider>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="outline"
-                  size="icon"
-                  onClick={handleSwap}
-                  disabled={sourceLang === "auto"}
-                  aria-label="Swap languages"
-                  className="shrink-0 h-10 w-10 rounded-full border-amber-300 dark:border-amber-800 hover:bg-amber-50 dark:hover:bg-amber-950/30 hover:border-amber-400 transition-all"
-                >
-                  <ArrowRightLeft className="h-4 w-4 text-amber-600" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>
-                {sourceLang === "auto"
-                  ? "Select a specific source language to swap"
-                  : "Swap source and target languages"}
-              </TooltipContent>
-            </Tooltip>
-          </TooltipProvider>
+          <div className="flex items-center justify-center sm:shrink-0">
+            <TooltipProvider>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    onClick={handleSwap}
+                    disabled={sourceLang === "auto"}
+                    aria-label="Swap languages"
+                    className="h-10 w-10 rounded-full border-amber-300 dark:border-amber-800 hover:bg-amber-50 dark:hover:bg-amber-950/30 hover:border-amber-400 transition-all disabled:opacity-40"
+                  >
+                    <ArrowRightLeft className="h-4 w-4 text-amber-600" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {sourceLang === "auto"
+                    ? "Select a specific source language to swap"
+                    : "Swap source and target languages"}
+                </TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          </div>
 
           {/* Target Language Selector */}
           <div className="flex-1">
@@ -501,14 +856,17 @@ export default function Home() {
                       value={targetSearch}
                       onChange={(e) => setTargetSearch(e.target.value)}
                       className="w-full pl-8 pr-3 py-2 text-sm border rounded-md bg-background focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                      aria-label="Search target languages"
                     />
                   </div>
                 </div>
-                <ScrollArea className="h-64">
+                <ScrollArea className="h-64" role="listbox" aria-label="Target language list">
                   <div className="p-1">
                     {filteredTargetLanguages.map((lang) => (
                       <button
                         key={lang.code}
+                        role="option"
+                        aria-selected={targetLang === lang.code}
                         onClick={() => {
                           setTargetLang(lang.code);
                           setTargetOpen(false);
@@ -538,6 +896,17 @@ export default function Home() {
           </div>
         </div>
 
+        {/* Same language warning */}
+        {sameLanguageSelected && (
+          <div className="mb-4 p-3 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 flex items-center gap-2 text-sm text-amber-700 dark:text-amber-400">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>
+              Source and target languages are the same. Select a different target
+              language to translate.
+            </span>
+          </div>
+        )}
+
         {/* Translation Panels */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
           {/* Source Panel */}
@@ -557,22 +926,54 @@ export default function Home() {
                     `Source (${selectedSourceLang?.name || "Unknown"})`
                   )}
                 </label>
-                {sourceText && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      setSourceText("");
-                      setTranslatedText("");
-                      setDetectedLang(null);
-                    }}
-                    className="h-6 text-xs text-muted-foreground hover:text-destructive"
-                    aria-label="Clear source text"
-                  >
-                    <X className="h-3 w-3 mr-1" />
-                    Clear
-                  </Button>
-                )}
+                <div className="flex items-center gap-1">
+                  {/* Source TTS button */}
+                  {sourceText && (
+                    <TooltipProvider>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            onClick={handleSpeakSource}
+                            className="h-7 w-7"
+                            aria-label={
+                              isSpeakingSource
+                                ? "Stop speaking source text"
+                                : "Listen to source text"
+                            }
+                          >
+                            {isSpeakingSource ? (
+                              <VolumeX className="h-3.5 w-3.5 text-amber-500" />
+                            ) : (
+                              <Volume2 className="h-3.5 w-3.5" />
+                            )}
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>
+                          {isSpeakingSource ? "Stop" : "Listen to source"}
+                        </TooltipContent>
+                      </Tooltip>
+                    </TooltipProvider>
+                  )}
+                  {sourceText && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        setSourceText("");
+                        setTranslatedText("");
+                        setDetectedLang(null);
+                        setTranslationSource(null);
+                      }}
+                      className="h-6 text-xs text-muted-foreground hover:text-destructive"
+                      aria-label="Clear source text"
+                    >
+                      <X className="h-3 w-3 mr-1" />
+                      Clear
+                    </Button>
+                  )}
+                </div>
               </div>
               <Textarea
                 ref={sourceTextareaRef}
@@ -584,18 +985,24 @@ export default function Home() {
                   }
                 }}
                 placeholder="Enter text to translate..."
-                className="min-h-[160px] sm:min-h-[200px] resize-none text-base border-0 focus-visible:ring-0 p-0 bg-transparent placeholder:text-muted-foreground/50"
+                className="min-h-[160px] sm:min-h-[200px] max-h-[400px] resize-none text-base border-0 focus-visible:ring-0 p-0 bg-transparent placeholder:text-muted-foreground/50"
                 aria-label="Source text input"
               />
               <div className="flex items-center justify-between mt-2 pt-2 border-t">
                 <div className="flex items-center gap-3 text-xs text-muted-foreground">
-                  <span>
+                  <span className={charLimitReached ? "text-destructive font-medium" : ""}>
                     {charCount}/{MAX_CHARS} chars
                   </span>
                   <span>{wordCount} words</span>
                 </div>
-                {charCount > MAX_CHARS * 0.9 && (
-                  <span className="text-xs text-destructive flex items-center gap-1">
+                {charLimitReached && (
+                  <span className="text-xs text-destructive flex items-center gap-1 font-medium">
+                    <AlertCircle className="h-3 w-3" />
+                    Character limit reached
+                  </span>
+                )}
+                {!charLimitReached && charNearLimit && (
+                  <span className="text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1">
                     <AlertCircle className="h-3 w-3" />
                     Near limit
                   </span>
@@ -605,7 +1012,11 @@ export default function Home() {
           </Card>
 
           {/* Target Panel */}
-          <Card className="relative border-amber-200/50 dark:border-amber-800/30 bg-gradient-to-br from-amber-50/30 to-orange-50/30 dark:from-amber-950/10 dark:to-orange-950/10">
+          <Card
+            className={`relative border-amber-200/50 dark:border-amber-800/30 bg-gradient-to-br from-amber-50/30 to-orange-50/30 dark:from-amber-950/10 dark:to-orange-950/10 transition-colors duration-300 ${
+              copyFlash ? "ring-2 ring-green-400/50 dark:ring-green-500/40" : ""
+            }`}
+          >
             <CardContent className="p-4 sm:p-5">
               <div className="flex items-center justify-between mb-2">
                 <label className="text-sm font-medium text-muted-foreground flex items-center gap-1.5">
@@ -617,7 +1028,8 @@ export default function Home() {
                         variant="outline"
                         className="text-[10px] px-1.5 py-0 h-4 border-amber-300 text-amber-600"
                       >
-                        Detected: {getLanguageByCode(detectedLang)?.name || detectedLang}
+                        Detected:{" "}
+                        {getLanguageByCode(detectedLang)?.name || detectedLang}
                       </Badge>
                     </>
                   ) : (
@@ -657,9 +1069,17 @@ export default function Home() {
               </div>
 
               {isLoading ? (
-                <div className="min-h-[160px] sm:min-h-[200px] flex flex-col items-center justify-center gap-3">
-                  <Loader2 className="h-8 w-8 animate-spin text-amber-500" />
-                  <p className="text-sm text-muted-foreground">Translating...</p>
+                <div className="min-h-[160px] sm:min-h-[200px] space-y-3 py-2">
+                  <Skeleton className="h-4 w-full" />
+                  <Skeleton className="h-4 w-5/6" />
+                  <Skeleton className="h-4 w-4/6" />
+                  <Skeleton className="h-4 w-3/5" />
+                  <Skeleton className="h-4 w-2/3" />
+                  <Skeleton className="h-4 w-1/2" />
+                  <div className="flex items-center gap-2 pt-2">
+                    <Loader2 className="h-4 w-4 animate-spin text-amber-500" />
+                    <p className="text-sm text-muted-foreground">Translating...</p>
+                  </div>
                 </div>
               ) : translatedText ? (
                 <div className="min-h-[160px] sm:min-h-[200px]">
@@ -668,11 +1088,22 @@ export default function Home() {
                   </p>
                 </div>
               ) : (
-                <div className="min-h-[160px] sm:min-h-[200px] flex flex-col items-center justify-center gap-2">
-                  <Languages className="h-10 w-10 text-muted-foreground/20" />
-                  <p className="text-sm text-muted-foreground/60">
-                    Translation will appear here
-                  </p>
+                <div className="min-h-[160px] sm:min-h-[200px] flex flex-col items-center justify-center gap-3">
+                  <div className="h-16 w-16 rounded-2xl bg-amber-100 dark:bg-amber-900/30 flex items-center justify-center">
+                    <Languages className="h-8 w-8 text-amber-500/60" />
+                  </div>
+                  <div className="text-center">
+                    <p className="text-sm text-muted-foreground font-medium">
+                      Ready to translate
+                    </p>
+                    <p className="text-xs text-muted-foreground/60 mt-1">
+                      Enter text on the left and click{" "}
+                      <span className="font-medium text-amber-600 dark:text-amber-400">
+                        Translate
+                      </span>{" "}
+                      to get started
+                    </p>
+                  </div>
                 </div>
               )}
 
@@ -681,8 +1112,19 @@ export default function Home() {
                   {translatedText && (
                     <span>{translatedWordCount} words</span>
                   )}
+                  {translationSource && translationSource !== "none" && (
+                    <Badge
+                      variant="outline"
+                      className="text-[10px] px-1.5 py-0 h-4 gap-1 border-amber-300 text-amber-600"
+                    >
+                      <Sparkles className="h-2.5 w-2.5" />
+                      {translationSource === "azure"
+                        ? "Microsoft Translator"
+                        : "AI Engine"}
+                    </Badge>
+                  )}
                 </div>
-                {isSpeaking && (
+                {(isSpeaking || isSpeakingSource) && (
                   <Badge
                     variant="secondary"
                     className="text-[10px] gap-1 animate-pulse"
@@ -700,8 +1142,14 @@ export default function Home() {
         <div className="flex flex-wrap items-center justify-center gap-3">
           <Button
             onClick={handleTranslate}
-            disabled={isLoading || !sourceText.trim()}
-            className="px-8 bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-600 hover:to-orange-700 text-white shadow-lg shadow-amber-500/25 disabled:opacity-50 disabled:shadow-none transition-all"
+            disabled={
+              isLoading ||
+              !sourceText.trim() ||
+              sameLanguageSelected ||
+              !isOnline ||
+              charLimitReached
+            }
+            className="px-8 bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-600 hover:to-orange-700 text-white shadow-lg shadow-amber-500/25 disabled:opacity-50 disabled:shadow-none disabled:cursor-not-allowed transition-all"
             size="lg"
             aria-label="Translate text"
           >
@@ -722,7 +1170,7 @@ export default function Home() {
             variant="outline"
             onClick={handleClear}
             disabled={!sourceText && !translatedText}
-            className="gap-2"
+            className="gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
             aria-label="Clear text"
           >
             <Trash2 className="h-4 w-4" />
@@ -732,7 +1180,7 @@ export default function Home() {
           <Button
             variant="outline"
             onClick={handleReset}
-            className="gap-2"
+            className="gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
             aria-label="Reset all"
           >
             <RotateCcw className="h-4 w-4" />
