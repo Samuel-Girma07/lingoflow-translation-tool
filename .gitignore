@@ -60,3 +60,6 @@ coverage/
 .cache/
 .temp/
 *.pem
+
+# Archive (non-website files, kept locally but not pushed to git)
+_archive/
