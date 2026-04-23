@@ -51,3 +51,28 @@ Stage Summary:
 - PROJECT_OVERVIEW.md explains architecture decisions with rationale
 - INSTALLATION.md includes troubleshooting for 7 common issues
 - GITHUB_METADATA.md provides repo description, topics, and commit plan
+
+---
+Task ID: 3
+Agent: Main Agent
+Task: Create non-code internship submission materials
+
+Work Log:
+- Reviewed full project codebase (API routes, page component, languages data) for accuracy
+- Created SUBMISSION_GUIDE.md with 6 major sections:
+  1. GitHub submission assets: repo name (CodeAlpha_LanguageTranslationTool), description, project summary, release title and notes
+  2. LinkedIn content: full professional post, shorter caption, 5 hashtags, confident-but-not-exaggerated version
+  3. Video explanation assets: 75-second script, 2m45s detailed script, demo flow storyboard with timestamps
+  4. Submission checklists: GitHub repo (16 items), code cleanup (14 items), README (19 items), demo video (15 items), final submission form (7 items)
+  5. Viva/interview preparation: 15 questions with strong sample answers covering React hooks, CORS, env vars, error handling, TTS, architecture, dual-engine, auto-detect, swap, validation, Web Speech API limitations, and more
+  6. Resume/project section: project title, 3 polished bullet points, short portfolio paragraph
+- Added quick reference card for viva prep
+- All content is specific to the LingoFlow project (not generic templates)
+- Answers reference actual code implementation details (e.g., zh-Hans→zh-CN mapping, Ocp-Apim-Subscription-Key header, 5000 char limit)
+
+Stage Summary:
+- Complete SUBMISSION_GUIDE.md (~14 KB) with all non-code submission materials
+- 15 viva questions with detailed, project-specific answers
+- 71 checklist items across 5 categories
+- Two video scripts (75s and 2m45s) with matching demo storyboard
+- LinkedIn posts, resume bullets, and portfolio paragraph ready to use
